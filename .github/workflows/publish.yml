@@ -1,0 +1,70 @@
+name: Publish to GoDaddy
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'site/**'
+      - '.github/workflows/publish.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: godaddy-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Check the release
+        shell: bash
+        run: |
+          set -eu
+          find site -type f -name '*.php' -exec php -l '{}' \; | tee "$RUNNER_TEMP/php-lint"
+          if grep -Eq 'Errors parsing|Parse error|Fatal error' "$RUNNER_TEMP/php-lint"; then exit 1; fi
+          test -s site/index.html
+          test -s site/robots.txt
+          test -s site/sitemap.xml
+          if find site \( -type l -o -name '.env*' -o -name '*.sqlite*' -o -name '*.pem' -o -name '*.key' -o -name '*.db' \) -print | grep -q .; then exit 1; fi
+
+      - name: Stamp this release
+        run: echo "$GITHUB_SHA" > site/assets/release.txt
+
+      - name: Verify hosting credentials are configured
+        env:
+          PASSWORD: ${{ secrets.GODADDY_FTPS_PASSWORD }}
+        run: |
+          if [ -z "$PASSWORD" ]; then
+            echo "::error::Set the site's directory-scoped GODADDY_FTPS_PASSWORD repository secret."
+            exit 1
+          fi
+
+      - name: Publish the website directory over verified TLS
+        uses: SamKirkland/FTP-Deploy-Action@110f9186c050f71550953127052e77650219c287 # v4.4.0
+        with:
+          server: p3plzcpnl504281.prod.phx3.secureserver.net
+          username: github-lawndale@nowincometax.com
+          password: ${{ secrets.GODADDY_FTPS_PASSWORD }}
+          protocol: ftps
+          security: strict
+          local-dir: ./site/
+          server-dir: ./
+          state-name: .now-deploy-state.json
+          log-level: minimal
+
+      - name: Verify public HTTPS serves this release
+        shell: bash
+        run: |
+          set -eu
+          curl --fail --silent --show-error --retry 3 --retry-all-errors --max-time 45 'https://nowincometaxlawndale.com/assets/release.txt?commit='"$GITHUB_SHA" -o "$RUNNER_TEMP/release.txt"
+          cmp site/assets/release.txt "$RUNNER_TEMP/release.txt"
+          curl --fail --silent --show-error --max-time 45 'https://nowincometaxlawndale.com/?release='"$GITHUB_SHA" -o "$RUNNER_TEMP/home.html"
+          python -c 'from pathlib import Path; import re, sys; title=lambda p: re.search(r"<title[^>]*>(.*?)</title>",Path(p).read_text(),re.S|re.I)[1]; assert title(sys.argv[1]) == title(sys.argv[2]), "Homepage is not serving the website release"' site/index.html "$RUNNER_TEMP/home.html"
